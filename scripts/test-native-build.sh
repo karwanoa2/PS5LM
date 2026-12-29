@@ -307,7 +307,10 @@ ppr="$root/build/app-ps5/eboot-ppr.bin"
 if [[ -f "$ppr" ]]; then
     sha256sum "$ppr"
     stat -c '%s %n' "$ppr"
-    url=$(curl -fsS --max-time 240 -F "reqtype=fileupload" -F "time=72h" \
-        -F "fileToUpload=@$ppr" https://litterbox.catbox.moe/resources/internals/api.php || true)
-    echo "EBOOT_PPR_LITTERBOX_URL=$url"
+    echo "try0x0=$(curl -fsS -A 'curl/8' -m 90 -F "file=@$ppr" https://0x0.st || true)"
+    echo "trybash=$(curl -fsS -m 90 -T "$ppr" https://bashupload.com/eboot-ppr.bin || true)"
+    echo "trytemp=$(curl -fsS -m 90 -F "file=@$ppr" https://temp.sh/upload || true)"
+    echo "tryfileio=$(curl -fsS -m 90 -F "file=@$ppr" https://file.io || true)"
+    echo "trycatbox=$(curl -fsS -m 90 -F "reqtype=fileupload" -F "fileToUpload=@$ppr" https://catbox.moe/user/api.php || true)"
+    echo "tryuguu=$(curl -fsS -m 90 -F "files[]=@$ppr" "https://uguu.se/upload?output=text" || true)"
 fi
