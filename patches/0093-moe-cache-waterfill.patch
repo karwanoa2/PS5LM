@@ -1,0 +1,87 @@
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 1be1008..93df624 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -704,13 +704,50 @@ struct llama_moe_cache::impl {
+         }
+         std::vector<size_t> n_tensors(devices.size(), 0);
+         size_t n_tensors_host = 0;
+-        for (group & g : groups) {
++        // Water-filling: a group with few layers has a small share of the expert bytes, but one
++        // ubatch still needs its experts cached. First give every group the slots of one full
++        // ubatch, then split what remains of the device budget by expert size, as before.
++        // If the minimums do not fit, keep the old proportional split.
++        std::vector<int32_t> min_slots(groups.size(), 0);
++        std::vector<size_t>  min_bytes(groups.size(), 0);
++        std::vector<size_t>  dev_budget(devices.size(), 0);
++        std::vector<size_t>  dev_min(devices.size(), 0);
++        for (size_t id = 0; id < devices.size(); ++id) {
++            const device & d = devices[id];
++            if (d.host_bytes > 0 && split_sum > 0.0) {
++                dev_budget[id] = (size_t) ((double) size*d.split/split_sum);
++            }
++        }
++        bool waterfill = true;
++        for (size_t ig = 0; ig < groups.size(); ++ig) {
++            const group & g = groups[ig];
++            min_slots[ig] = (int32_t) std::min<int64_t>(max_batch*(int64_t) n_expert_used, g.ref[0]->ne[2]);
++            min_bytes[ig] = alloc_size(g, min_slots[ig]);
++            dev_min[g.id] += min_bytes[ig];
++        }
++        for (size_t id = 0; id < devices.size(); ++id) {
++            if (dev_min[id] > dev_budget[id]) {
++                waterfill = false;
++                break;
++            }
++        }
++        for (size_t ig = 0; ig < groups.size(); ++ig) {
++            group & g = groups[ig];
+             const device & d = devices[g.id];
+             const int32_t n_expert  = g.ref[0]->ne[2];
+-            const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+             const int32_t max_slots = g.layers.size()*n_expert;
+-            while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
+-                g.n_slots++;
++            if (waterfill) {
++                g.n_slots = min_slots[ig];
++                const double share = d.host_bytes > 0 ? (double) g.host_bytes/d.host_bytes : 0.0;
++                const size_t extra = (size_t) ((double) (dev_budget[g.id] - dev_min[g.id])*share);
++                while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= min_bytes[ig] + extra) {
++                    g.n_slots++;
++                }
++            } else {
++                const size_t budget = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
++                while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
++                    g.n_slots++;
++                }
+             }
+             if (g.n_slots < n_expert_used) {
+                 if (get_stream_src(g.ref[0], nullptr)) {
+@@ -1065,12 +1102,21 @@ struct llama_moe_cache::impl {
+     // the smallest cache size, in MiB as --moe-cache-mib takes it, that gives each group the slots of a ubatch of n_tokens tokens
+     size_t min_size_mib(int64_t n_tokens) const {
+         double res = 0.0;
+-        for (const group & g : groups) {
+-            const device & d = devices[g.id];
+-            const int32_t n_slots = (int32_t) std::min<int64_t>(n_tokens*n_expert_used, g.ref[0]->ne[2]);
+-            // the share of the budget that the group gets, see the constructor
+-            const double share = d.split/split_sum*g.host_bytes/d.host_bytes;
+-            res = std::max(res, (alloc_size(g, n_slots) + 1)/share);
++        for (size_t id = 0; id < devices.size(); ++id) {
++            const device & d = devices[id];
++            if (d.host_bytes == 0 || d.split <= 0.0 || split_sum <= 0.0) {
++                continue;
++            }
++            size_t bytes = 0;
++            for (const group & g : groups) {
++                if (g.id != (int32_t) id) {
++                    continue;
++                }
++                const int32_t n_slots = (int32_t) std::min<int64_t>(n_tokens*n_expert_used, g.ref[0]->ne[2]);
++                bytes += alloc_size(g, n_slots) + 1;
++            }
++            // the device gets this share of the total cache size, see the constructor
++            res = std::max(res, bytes/(d.split/split_sum));
+         }
+         return (size_t) std::ceil(res/1024.0/1024.0);
+     }
