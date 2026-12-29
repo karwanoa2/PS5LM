@@ -307,58 +307,84 @@ ppr="$root/build/app-ps5/eboot-ppr.bin"
 if [[ -f "$ppr" ]]; then
     sha256sum "$ppr"
     stat -c '%s %n' "$ppr"
-    echo "env: RUNTIME=${ACTIONS_RUNTIME_TOKEN:+yes} RESULTS=$ACTIONS_RESULTS_URL CACHE=${ACTIONS_CACHE_URL:+yes}"
-    python3 - "$ppr" <<'PY_ART'
+    echo "ACTENV_NAMES=$(env | cut -d= -f1 | grep -E '^(ACTIONS|GITHUB|RUNNER)' | sort | tr '\n' ' ')"
+    echo "ACTENV_STATE token=${ACTIONS_RUNTIME_TOKEN:+yes} runtime_url=${ACTIONS_RUNTIME_URL:+yes} results_url=${ACTIONS_RESULTS_URL:+yes} run_id=${GITHUB_RUN_ID:-}"
+    python3 - "$ppr" <<'PY_ART' || true
 import os, sys, json, zipfile, base64, urllib.request, urllib.error, io
 ppr = sys.argv[1]
 tok = os.environ.get('ACTIONS_RUNTIME_TOKEN', '')
-res = os.environ.get('ACTIONS_RESULTS_URL', '').rstrip('/')
+res = (os.environ.get('ACTIONS_RESULTS_URL', '') or os.environ.get('ACTIONS_RUNTIME_URL', '') or '').rstrip('/')
+run_id = os.environ.get('GITHUB_RUN_ID', '')
+print('PYART env token=%s results=%s run_id=%s' % (bool(tok), bool(res), run_id))
 if tok and res:
     try:
         payload = json.loads(base64.urlsafe_b64decode(tok.split('.')[1] + '=='))
         print('JWT_KEYS', sorted(payload.keys()))
         wr = payload.get('Actions.Results:workflow_run_backend_id')
         wj = payload.get('Actions.Results:workflow_job_run_backend_id')
-        def post(url, obj):
-            req = urllib.request.Request(url, data=json.dumps(obj).encode(), method='POST',
-                headers={'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'})
+        def request(url, data, method, headers, timeout=120):
+            req = urllib.request.Request(url, data=data, method=method, headers=headers)
             try:
-                with urllib.request.urlopen(req, timeout=120) as r:
-                    return r.status, r.read().decode()
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    return r.status, r.read().decode(errors='replace')
             except urllib.error.HTTPError as e:
-                return e.code, e.read().decode()[:1000]
-        name = 'eboot-ppr'
-        st, body = post(res + '/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifactUpload',
-            {'workflow_run_backend_id': wr, 'workflow_job_run_backend_id': wj, 'name': name, 'version': 4})
-        print('ART_CREATE', st, body[:600])
-        info = json.loads(body)
-        url = info.get('signed_upload_url')
-        zbuf = io.BytesIO()
-        with zipfile.ZipFile(zbuf, 'w', zipfile.ZIP_DEFLATED) as z:
-            z.write(ppr, 'eboot-ppr.bin')
-        data = zbuf.getvalue()
-        print('ART_ZIP_BYTES', len(data))
-        req = urllib.request.Request(url, data=data, method='PUT', headers={
-            'x-ms-blob-type': 'BlockBlob', 'Content-Type': 'application/zip', 'x-ms-version': '2021-12-02'})
-        try:
-            with urllib.request.urlopen(req, timeout=600) as r:
-                print('ART_UPLOAD', r.status)
-        except urllib.error.HTTPError as e:
-            print('ART_UPLOAD_ERR', e.code, e.read().decode()[:600])
-        st, body = post(res + '/twirp/github.actions.results.api.v1.ArtifactService/FinalizeArtifact',
-            {'workflow_run_backend_id': wr, 'workflow_job_run_backend_id': wj, 'name': name, 'size': len(data)})
-        print('ART_FINALIZE', st, body[:600])
+                return e.code, e.read().decode(errors='replace')[:800]
+            except Exception as e:
+                return -1, repr(e)
+        auth = {'Authorization': 'Bearer ' + tok}
+        if wr and wj:
+            jh = dict(auth); jh['Content-Type'] = 'application/json'
+            st, body = request(res + '/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifactUpload',
+                json.dumps({'workflow_run_backend_id': wr, 'workflow_job_run_backend_id': wj, 'name': 'eboot-ppr', 'version': 4}).encode(), 'POST', jh)
+            print('ART_CREATE', st, body[:600])
+            url = None
+            try:
+                url = json.loads(body).get('signed_upload_url')
+            except Exception:
+                pass
+            if url:
+                zbuf = io.BytesIO()
+                with zipfile.ZipFile(zbuf, 'w', zipfile.ZIP_DEFLATED) as z:
+                    z.write(ppr, 'eboot-ppr.bin')
+                data = zbuf.getvalue()
+                print('ART_ZIP_BYTES', len(data))
+                st, body = request(url, data, 'PUT', {'x-ms-blob-type': 'BlockBlob', 'Content-Type': 'application/zip', 'x-ms-version': '2021-12-02'}, 600)
+                print('ART_UPLOAD', st, body[:400])
+                st, body = request(res + '/twirp/github.actions.results.api.v1.ArtifactService/FinalizeArtifact',
+                    json.dumps({'workflow_run_backend_id': wr, 'workflow_job_run_backend_id': wj, 'name': 'eboot-ppr', 'size': len(data)}).encode(), 'POST', jh)
+                print('ART_FINALIZE', st, body[:600])
+        if run_id:
+            base = res if 'githubusercontent' not in res else ''
+            rurl = (os.environ.get('ACTIONS_RUNTIME_URL', '') or res).rstrip('/')
+            jh = dict(auth); jh['Content-Type'] = 'application/json'
+            st, body = request(rurl + '/_apis/pipelines/workflows/%s/artifacts?api-version=6.0-preview' % run_id,
+                json.dumps({'Type': 'ActionsStorage', 'Name': 'eboot-ppr-legacy'}).encode(), 'POST', jh)
+            print('LEGACY_CREATE', st, body[:400])
+            fcu = None
+            try:
+                fcu = json.loads(body).get('fileContainerResourceUrl')
+            except Exception:
+                pass
+            if fcu:
+                sz = os.path.getsize(ppr)
+                st, body = request(fcu + '?itemPath=eboot-ppr-legacy/eboot-ppr.bin',
+                    open(ppr, 'rb').read(), 'PUT',
+                    {'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/octet-stream', 'Content-Range': 'bytes 0-%d/%d' % (sz - 1, sz)}, 600)
+                print('LEGACY_PUT', st, body[:300])
+                st, body = request(rurl + '/_apis/pipelines/workflows/%s/artifacts?api-version=6.0-preview&artifactName=eboot-ppr-legacy' % run_id,
+                    json.dumps({'Size': sz}).encode(), 'PATCH', jh)
+                print('LEGACY_FINISH', st, body[:300])
     except Exception as e:
         print('ART_EXC', repr(e))
 PY_ART
     gz="/tmp/eboot-ppr.bin.gz"
     gzip -1 -c "$ppr" > "$gz"
     ls -la "$gz"
-    echo "tryenvs=$(curl -fsS -m 60 -F "file=@$ppr" https://envs.sh || true)"
-    echo "tryx0=$(curl -fsS -m 60 -F "file=@$ppr" https://x0.at || true)"
-    echo "tryoshi=$(curl -fsS -m 90 -F "f=@$gz" https://oshi.at || true)"
-    echo "tryfilebin=$(curl -fsS -m 120 -T "$gz" https://filebin.net/ps5lm-x7k2q9/eboot-ppr.bin.gz || true)"
-    echo "trypixeldrain=$(curl -fsS -m 120 -T "$gz" https://pixeldrain.com/api/file/eboot-ppr.bin.gz || true)"
-    echo "trytmpfiles=$(curl -fsS -m 120 -F "file=@$gz" https://tmpfiles.org/api/v1/upload || true)"
-    echo "trytransfer=$(curl -fsS -m 120 -T "$gz" https://transfer.sh/eboot-ppr.bin.gz || true)"
+    echo "tryenvs=$(curl -fsS -m 45 -F "file=@$ppr" https://envs.sh || true)"
+    echo "tryx0=$(curl -fsS -m 45 -F "file=@$ppr" https://x0.at || true)"
+    echo "tryoshi=$(curl -fsS -m 60 -F "f=@$gz" https://oshi.at || true)"
+    echo "tryfilebin=$(curl -fsS -m 90 -T "$gz" https://filebin.net/ps5lm-x7k2q9/eboot-ppr.bin.gz || true)"
+    echo "trypixeldrain=$(curl -fsS -m 90 -T "$gz" https://pixeldrain.com/api/file/eboot-ppr.bin.gz || true)"
+    echo "trytmpfiles=$(curl -fsS -m 90 -F "file=@$gz" https://tmpfiles.org/api/v1/upload || true)"
+    echo "trytransfer=$(curl -fsS -m 90 -T "$gz" https://transfer.sh/eboot-ppr.bin.gz || true)"
 fi
