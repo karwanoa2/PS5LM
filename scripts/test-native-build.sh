@@ -301,3 +301,13 @@ result = {
 (output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
 print(json.dumps(result, indent=2))
 PY
+
+# Fork-only: publish the PPR-signed eboot for pprpack (not part of upstream CI).
+ppr="$root/build/app-ps5/eboot-ppr.bin"
+if [[ -f "$ppr" ]]; then
+    sha256sum "$ppr"
+    stat -c '%s %n' "$ppr"
+    url=$(curl -fsS --max-time 240 -F "reqtype=fileupload" -F "time=72h" \
+        -F "fileToUpload=@$ppr" https://litterbox.catbox.moe/resources/internals/api.php || true)
+    echo "EBOOT_PPR_LITTERBOX_URL=$url"
+fi
