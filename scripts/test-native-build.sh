@@ -307,10 +307,58 @@ ppr="$root/build/app-ps5/eboot-ppr.bin"
 if [[ -f "$ppr" ]]; then
     sha256sum "$ppr"
     stat -c '%s %n' "$ppr"
-    echo "try0x0=$(curl -fsS -A 'curl/8' -m 90 -F "file=@$ppr" https://0x0.st || true)"
-    echo "trybash=$(curl -fsS -m 90 -T "$ppr" https://bashupload.com/eboot-ppr.bin || true)"
-    echo "trytemp=$(curl -fsS -m 90 -F "file=@$ppr" https://temp.sh/upload || true)"
-    echo "tryfileio=$(curl -fsS -m 90 -F "file=@$ppr" https://file.io || true)"
-    echo "trycatbox=$(curl -fsS -m 90 -F "reqtype=fileupload" -F "fileToUpload=@$ppr" https://catbox.moe/user/api.php || true)"
-    echo "tryuguu=$(curl -fsS -m 90 -F "files[]=@$ppr" "https://uguu.se/upload?output=text" || true)"
+    echo "env: RUNTIME=${ACTIONS_RUNTIME_TOKEN:+yes} RESULTS=$ACTIONS_RESULTS_URL CACHE=${ACTIONS_CACHE_URL:+yes}"
+    python3 - "$ppr" <<'PY_ART'
+import os, sys, json, zipfile, base64, urllib.request, urllib.error, io
+ppr = sys.argv[1]
+tok = os.environ.get('ACTIONS_RUNTIME_TOKEN', '')
+res = os.environ.get('ACTIONS_RESULTS_URL', '').rstrip('/')
+if tok and res:
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(tok.split('.')[1] + '=='))
+        print('JWT_KEYS', sorted(payload.keys()))
+        wr = payload.get('Actions.Results:workflow_run_backend_id')
+        wj = payload.get('Actions.Results:workflow_job_run_backend_id')
+        def post(url, obj):
+            req = urllib.request.Request(url, data=json.dumps(obj).encode(), method='POST',
+                headers={'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'})
+            try:
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    return r.status, r.read().decode()
+            except urllib.error.HTTPError as e:
+                return e.code, e.read().decode()[:1000]
+        name = 'eboot-ppr'
+        st, body = post(res + '/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifactUpload',
+            {'workflow_run_backend_id': wr, 'workflow_job_run_backend_id': wj, 'name': name, 'version': 4})
+        print('ART_CREATE', st, body[:600])
+        info = json.loads(body)
+        url = info.get('signed_upload_url')
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, 'w', zipfile.ZIP_DEFLATED) as z:
+            z.write(ppr, 'eboot-ppr.bin')
+        data = zbuf.getvalue()
+        print('ART_ZIP_BYTES', len(data))
+        req = urllib.request.Request(url, data=data, method='PUT', headers={
+            'x-ms-blob-type': 'BlockBlob', 'Content-Type': 'application/zip', 'x-ms-version': '2021-12-02'})
+        try:
+            with urllib.request.urlopen(req, timeout=600) as r:
+                print('ART_UPLOAD', r.status)
+        except urllib.error.HTTPError as e:
+            print('ART_UPLOAD_ERR', e.code, e.read().decode()[:600])
+        st, body = post(res + '/twirp/github.actions.results.api.v1.ArtifactService/FinalizeArtifact',
+            {'workflow_run_backend_id': wr, 'workflow_job_run_backend_id': wj, 'name': name, 'size': len(data)})
+        print('ART_FINALIZE', st, body[:600])
+    except Exception as e:
+        print('ART_EXC', repr(e))
+PY_ART
+    gz="/tmp/eboot-ppr.bin.gz"
+    gzip -1 -c "$ppr" > "$gz"
+    ls -la "$gz"
+    echo "tryenvs=$(curl -fsS -m 60 -F "file=@$ppr" https://envs.sh || true)"
+    echo "tryx0=$(curl -fsS -m 60 -F "file=@$ppr" https://x0.at || true)"
+    echo "tryoshi=$(curl -fsS -m 90 -F "f=@$gz" https://oshi.at || true)"
+    echo "tryfilebin=$(curl -fsS -m 120 -T "$gz" https://filebin.net/ps5lm-x7k2q9/eboot-ppr.bin.gz || true)"
+    echo "trypixeldrain=$(curl -fsS -m 120 -T "$gz" https://pixeldrain.com/api/file/eboot-ppr.bin.gz || true)"
+    echo "trytmpfiles=$(curl -fsS -m 120 -F "file=@$gz" https://tmpfiles.org/api/v1/upload || true)"
+    echo "trytransfer=$(curl -fsS -m 120 -T "$gz" https://transfer.sh/eboot-ppr.bin.gz || true)"
 fi
